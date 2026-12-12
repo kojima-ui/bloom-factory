@@ -2,7 +2,7 @@
   "manifest_version": "1.0",
   "id": "content-resolver.bloomfactory.ytmusic",
   "name": "ytmusic",
-  "version": "5",
+  "version": "6",
   "type": "content-resolver",
   "thumbnail_url": "https://icon-icons.com/download-file?file=https%3A%2F%2Fimages.icon-icons.com%2F2657%2FPNG%2F256%2Fyoutube_music_icon_161084.png&id=161084&pack_or_individual=pack",
   "publisher": { "name": "bloomfactory" },

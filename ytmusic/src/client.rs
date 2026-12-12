@@ -25,7 +25,17 @@ const CLIENT_VERSION: &str = "1.20260222.01.00";
 const USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36";
 
-// ANDROID client — primary for ALL content (incl. YTM-exclusive).
+// VISIONOS client — primary for ALL content.
+// Returns direct audio/muxed URLs with c=VISIONOS; CDN supports HEAD and unbounded GET (mpv/ffmpeg compatible).
+// Numeric client ID = 101.
+const VISIONOS_CLIENT_NAME: &str = "VISIONOS";
+const VISIONOS_CLIENT_ID: &str = "101";
+const VISIONOS_CLIENT_VERSION: &str = "0.1";
+const VISIONOS_USER_AGENT: &str =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
+const VISIONOS_API_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+
+// ANDROID client — fallback when VISIONOS is unavailable.
 // Returns direct stream URLs with c=ANDROID; CDN supports HEAD and Range requests with User-Agent.
 // mpv/ffmpeg compatible. Numeric client ID = 3.
 const ANDROID_CLIENT_NAME: &str = "ANDROID";
@@ -36,7 +46,18 @@ const ANDROID_USER_AGENT: &str =
     "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip";
 const ANDROID_API_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
 
-// IOS client — faster fallback than TVHTML5 because it usually returns direct URLs.
+// ANDROID_VR client — primary fallback when ANDROID returns SABR-only or no audio streams.
+// Returns direct audio/muxed URLs with c=ANDROID_VR; CDN supports bounded Range requests (≤1MB).
+// Numeric client ID = 28.
+const ANDROID_VR_CLIENT_NAME: &str = "ANDROID_VR";
+const ANDROID_VR_CLIENT_ID: &str = "28";
+const ANDROID_VR_CLIENT_VERSION: &str = "1.65.10";
+const ANDROID_VR_SDK_VERSION: u32 = 32;
+const ANDROID_VR_USER_AGENT: &str =
+    "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+const ANDROID_VR_API_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+
+// IOS client — secondary fallback before TVHTML5.
 // Numeric client ID = 5.
 const IOS_CLIENT_NAME: &str = "IOS";
 const IOS_CLIENT_ID: &str = "5";
@@ -124,7 +145,29 @@ fn ensure_visitor_data_seeded() {
         return;
     }
 
-    // Try sw.js_data first (lightweight & extremely robust, from youtube-explode)
+    // Try youtubei/v1/visitor_id first (fast, reliable for ANDROID_VR / ANDROID).
+    let vr_body = json!({
+        "context": {
+            "client": {
+                "clientName": ANDROID_VR_CLIENT_NAME,
+                "clientVersion": ANDROID_VR_CLIENT_VERSION,
+                "hl": "en",
+                "gl": "US"
+            }
+        }
+    });
+    if let Ok(data) = yt_post_to_url(
+        "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false",
+        vr_body,
+        &[],
+    ) {
+        if let Some(vd) = extract_visitor_data_from_json(&data) {
+            cache_visitor_data(&vd);
+            return;
+        }
+    }
+
+    // Fallback to sw.js_data (lightweight & robust, from youtube-explode)
     let options = utils::RequestOptions {
         method: utils::HttpMethod::Get,
         headers: Some(vec![
@@ -770,21 +813,18 @@ pub fn clear_cached_visitor_data() {
 }
 
 pub fn get_streams(video_id: &str) -> Result<Vec<StreamSource>, anyhow::Error> {
-    // Fetch visitor data from the YouTube watch page.
+    // Fetch visitor data from the YouTube watch page / visitor_id endpoint.
     let visitor_data = fetch_visitor_data(video_id);
 
-    // --- Strategy 1: ANDROID client ---
-    match get_streams_android(video_id, visitor_data.as_deref()) {
+    // --- Strategy 1: VISIONOS client (direct audio URLs, unbounded GET / mpv compatible) ---
+    match get_streams_visionos(video_id, visitor_data.as_deref()) {
         Ok(streams) if !streams.is_empty() => {
             return Ok(streams);
         }
         _ => {
-            // ANDROID failed, which strongly suggests our cached visitorData is stale/invalid.
-            // Clear the cache, fetch fresh visitor data, and retry once.
             clear_cached_visitor_data();
             let fresh_visitor_data = fetch_visitor_data(video_id);
-
-            if let Ok(streams) = get_streams_android(video_id, fresh_visitor_data.as_deref()) {
+            if let Ok(streams) = get_streams_visionos(video_id, fresh_visitor_data.as_deref()) {
                 if !streams.is_empty() {
                     return Ok(streams);
                 }
@@ -792,15 +832,197 @@ pub fn get_streams(video_id: &str) -> Result<Vec<StreamSource>, anyhow::Error> {
         }
     }
 
-    // --- Strategy 2: IOS client (usually direct URLs; faster than TV cipher path) ---
-    if let Ok(streams) = get_streams_ios(video_id, visitor_data.as_deref()) {
+    // --- Strategy 2: ANDROID client (prefer only if it returns audio streams) ---
+    let mut android_muxed_fallback: Vec<StreamSource> = Vec::new();
+    match get_streams_android(video_id, visitor_data.as_deref()) {
+        Ok(streams) if streams.iter().any(|s| s.format != "mp4" && s.format != "webm") => {
+            return Ok(streams);
+        }
+        Ok(streams) if !streams.is_empty() => {
+            android_muxed_fallback = streams;
+        }
+        _ => {
+            clear_cached_visitor_data();
+            let fresh_visitor_data = fetch_visitor_data(video_id);
+            if let Ok(streams) = get_streams_android(video_id, fresh_visitor_data.as_deref()) {
+                if streams.iter().any(|s| s.format != "mp4" && s.format != "webm") {
+                    return Ok(streams);
+                }
+                if !streams.is_empty() {
+                    android_muxed_fallback = streams;
+                }
+            }
+        }
+    }
+
+    // --- Strategy 2: ANDROID_VR client (returns direct audio-only streams; ≤1MB Range) ---
+    let vd_for_vr = get_cached_visitor_data().or_else(|| fetch_visitor_data(video_id));
+    match get_streams_android_vr(video_id, vd_for_vr.as_deref()) {
+        Ok(streams) if !streams.is_empty() => {
+            return Ok(streams);
+        }
+        _ => {
+            clear_cached_visitor_data();
+            let fresh_vd = fetch_visitor_data(video_id);
+            if let Ok(streams) = get_streams_android_vr(video_id, fresh_vd.as_deref()) {
+                if !streams.is_empty() {
+                    return Ok(streams);
+                }
+            }
+        }
+    }
+
+    if !android_muxed_fallback.is_empty() {
+        return Ok(android_muxed_fallback);
+    }
+
+    // --- Strategy 3: IOS client (fallback) ---
+    let vd_for_ios = get_cached_visitor_data().or(visitor_data);
+    if let Ok(streams) = get_streams_ios(video_id, vd_for_ios.as_deref()) {
         if !streams.is_empty() {
             return Ok(streams);
         }
     }
 
-    // --- Strategy 3: TVHTML5 client (signatureCipher, last resort) ---
+    // --- Strategy 4: TVHTML5 client (signatureCipher, last resort) ---
     get_streams_tv(video_id)
+}
+
+/// VISIONOS client player API call — returns direct stream URLs with c=VISIONOS.
+fn get_streams_visionos(
+    video_id: &str,
+    visitor_data: Option<&str>,
+) -> Result<Vec<StreamSource>, anyhow::Error> {
+    let mut body = json!({
+        "context": {
+            "client": {
+                "clientName": VISIONOS_CLIENT_NAME,
+                "clientVersion": VISIONOS_CLIENT_VERSION,
+                "deviceMake": "Apple",
+                "deviceModel": "RealityDevice14,1",
+                "osName": "visionOS",
+                "osVersion": "2.0",
+                "hl": "en",
+                "gl": "US",
+                "utcOffsetMinutes": 0
+            }
+        },
+        "videoId": video_id,
+        "playbackContext": {
+            "contentPlaybackContext": {
+                "html5Preference": "HTML5_PREF_WANTS"
+            }
+        },
+        "contentCheckOk": true,
+        "racyCheckOk": true
+    });
+
+    if let Some(vd) = visitor_data {
+        body["context"]["client"]["visitorData"] = json!(vd);
+    }
+
+    let mut extra_headers: Vec<(&str, &str)> = vec![
+        ("User-Agent", VISIONOS_USER_AGENT),
+        ("X-YouTube-Client-Name", VISIONOS_CLIENT_ID),
+        ("X-YouTube-Client-Version", VISIONOS_CLIENT_VERSION),
+    ];
+    let vd_owned: String;
+    if let Some(vd) = visitor_data {
+        vd_owned = vd.to_string();
+        extra_headers.push(("X-Goog-Visitor-Id", &vd_owned));
+    }
+
+    let data = yt_post_to_url(VISIONOS_API_URL, body, &extra_headers)?;
+
+    let status = data
+        .get("playabilityStatus")
+        .and_then(|p| p.get("status"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("");
+
+    if status != "OK" {
+        let reason = data
+            .get("playabilityStatus")
+            .and_then(|p| p.get("reason"))
+            .and_then(|r| r.as_str())
+            .unwrap_or("Unknown");
+        return Err(anyhow::anyhow!(
+            "VISIONOS client: status={status}, reason={reason}"
+        ));
+    }
+
+    let visionos_headers = Some(vec![("User-Agent".to_string(), VISIONOS_USER_AGENT.to_string())]);
+    let streams = collect_direct_streams_with_headers_opts(&data, visionos_headers, false);
+    Ok(streams)
+}
+
+/// ANDROID_VR client player API call — returns direct audio stream URLs with c=ANDROID_VR.
+fn get_streams_android_vr(
+    video_id: &str,
+    visitor_data: Option<&str>,
+) -> Result<Vec<StreamSource>, anyhow::Error> {
+    let mut body = json!({
+        "context": {
+            "client": {
+                "clientName": ANDROID_VR_CLIENT_NAME,
+                "clientVersion": ANDROID_VR_CLIENT_VERSION,
+                "deviceMake": "Oculus",
+                "deviceModel": "Quest 3",
+                "androidSdkVersion": ANDROID_VR_SDK_VERSION,
+                "osName": "Android",
+                "osVersion": "12L",
+                "hl": "en",
+                "gl": "US",
+                "utcOffsetMinutes": 0
+            }
+        },
+        "videoId": video_id,
+        "playbackContext": {
+            "contentPlaybackContext": {
+                "html5Preference": "HTML5_PREF_WANTS"
+            }
+        },
+        "contentCheckOk": true,
+        "racyCheckOk": true
+    });
+
+    if let Some(vd) = visitor_data {
+        body["context"]["client"]["visitorData"] = json!(vd);
+    }
+
+    let mut extra_headers: Vec<(&str, &str)> = vec![
+        ("User-Agent", ANDROID_VR_USER_AGENT),
+        ("X-YouTube-Client-Name", ANDROID_VR_CLIENT_ID),
+        ("X-YouTube-Client-Version", ANDROID_VR_CLIENT_VERSION),
+    ];
+    let vd_owned: String;
+    if let Some(vd) = visitor_data {
+        vd_owned = vd.to_string();
+        extra_headers.push(("X-Goog-Visitor-Id", &vd_owned));
+    }
+
+    let data = yt_post_to_url(ANDROID_VR_API_URL, body, &extra_headers)?;
+
+    let status = data
+        .get("playabilityStatus")
+        .and_then(|p| p.get("status"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("");
+
+    if status != "OK" {
+        let reason = data
+            .get("playabilityStatus")
+            .and_then(|p| p.get("reason"))
+            .and_then(|r| r.as_str())
+            .unwrap_or("Unknown");
+        return Err(anyhow::anyhow!(
+            "ANDROID_VR client: status={status}, reason={reason}"
+        ));
+    }
+
+    let vr_headers = Some(vec![("User-Agent".to_string(), ANDROID_VR_USER_AGENT.to_string())]);
+    let streams = collect_direct_streams_with_headers_opts(&data, vr_headers, false);
+    Ok(streams)
 }
 
 /// ANDROID client player API call — returns direct stream URLs with c=ANDROID.
@@ -947,6 +1169,14 @@ fn collect_direct_streams_with_headers(
     data: &Value,
     headers: Option<Vec<(String, String)>>,
 ) -> Vec<StreamSource> {
+    collect_direct_streams_with_headers_opts(data, headers, true)
+}
+
+fn collect_direct_streams_with_headers_opts(
+    data: &Value,
+    headers: Option<Vec<(String, String)>>,
+    include_muxed: bool,
+) -> Vec<StreamSource> {
     let mut formats = data
         .get("streamingData")
         .and_then(|s| s.get("adaptiveFormats"))
@@ -954,13 +1184,15 @@ fn collect_direct_streams_with_headers(
         .cloned()
         .unwrap_or_default();
 
-    // Also merge formats from `formats` (muxed streams)
-    if let Some(muxed) = data
-        .get("streamingData")
-        .and_then(|s| s.get("formats"))
-        .and_then(|f| f.as_array())
-    {
-        formats.extend(muxed.clone());
+    // Also merge formats from `formats` (muxed streams) when requested
+    if include_muxed {
+        if let Some(muxed) = data
+            .get("streamingData")
+            .and_then(|s| s.get("formats"))
+            .and_then(|f| f.as_array())
+        {
+            formats.extend(muxed.clone());
+        }
     }
 
     let mut cipher_manifest: Option<cipher::CipherManifest> = None;
@@ -1164,3 +1396,4 @@ fn quality_rank(q: &bex_core::resolver::data_source::Quality) -> u8 {
         Quality::Low => 0,
     }
 }
+ 
