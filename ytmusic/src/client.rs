@@ -1396,4 +1396,3 @@ fn quality_rank(q: &bex_core::resolver::data_source::Quality) -> u8 {
         Quality::Low => 0,
     }
 }
- 

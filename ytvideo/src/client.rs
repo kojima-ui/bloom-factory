@@ -1392,4 +1392,3 @@ fn quality_rank(
         Quality::Low => 0,
     }
 }
- 
